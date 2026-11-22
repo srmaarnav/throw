@@ -1,0 +1,13 @@
+[package]
+name = "throw-cli"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[[bin]]
+name = "throw"
+path = "src/main.rs"
+
+[dependencies]
+throw-core = { path = "../throw-core" }
+

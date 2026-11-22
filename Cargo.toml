@@ -1,0 +1,4 @@
+[workspace]
+members = ["crates/throw-core", "crates/throw-cli"]
+resolver = "2"
+
