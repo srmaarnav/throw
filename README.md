@@ -8,10 +8,31 @@ excluded from the root Git repository.
 
 ## Status
 
-This repository is in active development. The compatibility baseline and Rust
-workspace have been established; HTTP sharing and pull behavior are under implementation.
+Throw implements compatible file and folder sharing, resumable single-stream pulls,
+parallel Range pulls, JSON activity logs, and release updates. Go Toss and Throw
+binary interoperability is supported.
 
 ## Workspace
 
 - `crates/throw-core`: protocol, naming, state, and platform-independent logic
 - `crates/throw-cli`: command-line executable and terminal behavior
+
+## Commands
+
+```text
+throw [-t seconds] [-p port] [-q] [-y] <file|folder>
+throw pull [-c 1-16] <link>
+throw stream [-c 1-16] <link>
+throw logs [-n count] [--path] [--clear]
+throw update [--check] [-y]
+throw -v
+```
+
+## Development
+
+```text
+cargo fmt --all
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo build --release --workspace
+```

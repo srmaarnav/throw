@@ -10,20 +10,29 @@ use axum::{
     routing::get,
 };
 use clap::{Parser, Subcommand};
-use futures_util::StreamExt;
 use std::{
-    fs, io,
+    fs,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::Arc,
     time::Duration,
 };
-use throw_core::naming::{safe_file_name, unique_path};
+use throw_core::naming::safe_file_name;
 use throw_core::protocol::{DEFAULT_DURATION_SECONDS, DEFAULT_PORT};
 use tokio::net::TcpListener;
 
+mod folder;
+mod logs;
+mod paths;
+mod pull;
+mod updater;
+
 #[derive(Debug, Parser)]
-#[command(name = "throw", version, about = "Share files over your local network")]
+#[command(
+    name = "throw",
+    disable_version_flag = true,
+    about = "Share files over your local network"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -40,6 +49,9 @@ struct Cli {
     #[arg(short = 'y')]
     assume_yes: bool,
 
+    #[arg(short = 'v', long = "version")]
+    show_version: bool,
+
     #[arg(value_name = "FILE_OR_FOLDER")]
     path: Option<PathBuf>,
 }
@@ -48,13 +60,31 @@ struct Cli {
 enum Command {
     Pull(PullArgs),
     Stream(PullArgs),
-    Logs,
-    Update,
+    Logs(LogsArgs),
+    Update(UpdateArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct LogsArgs {
+    #[arg(short = 'n', default_value_t = 20)]
+    count: usize,
+    #[arg(long)]
+    path: bool,
+    #[arg(long)]
+    clear: bool,
+}
+
+#[derive(Debug, clap::Args)]
+struct UpdateArgs {
+    #[arg(long)]
+    check: bool,
+    #[arg(short = 'y')]
+    yes: bool,
 }
 
 #[derive(Debug, clap::Args)]
 struct PullArgs {
-    #[arg(short = 'c', default_value_t = 1)]
+    #[arg(short = 'c', default_value_t = 4)]
     connections: usize,
 
     #[arg(value_name = "LINK")]
@@ -73,16 +103,37 @@ struct ShareState {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    if cli.show_version {
+        println!("throw version {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     match cli.command {
         Some(Command::Pull(args)) | Some(Command::Stream(args)) => {
             return run_pull(args).await;
         }
-        Some(Command::Logs) => {
-            println!("throw logs is planned for a later slice");
+        Some(Command::Logs(args)) => {
+            if args.path {
+                println!("{}", logs::log_file()?.display());
+            } else if args.clear {
+                if let Ok(path) = logs::log_file() {
+                    fs::write(path, "")?;
+                }
+                println!("Log cleared.");
+            } else {
+                for entry in logs::read_entries(Some(args.count))? {
+                    println!(
+                        "{}  {}  {}  {}",
+                        entry.time.format("%Y-%m-%d %H:%M:%S"),
+                        entry.event,
+                        entry.file,
+                        entry.status.unwrap_or_default()
+                    );
+                }
+            }
             return Ok(());
         }
-        Some(Command::Update) => {
-            println!("throw update is planned for a later slice");
+        Some(Command::Update(args)) => {
+            updater::run(args.check, args.yes).await?;
             return Ok(());
         }
         None => {}
@@ -99,17 +150,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("Error: -t must be a positive number of seconds.");
         std::process::exit(2);
     }
-    if path.is_dir() {
-        eprintln!("Error: folder sharing is planned for a later slice.");
-        std::process::exit(2);
-    }
-
     let absolute = fs::canonicalize(&path)?;
+    let info = fs::metadata(&absolute)?;
+    let mut zip_cleanup: Option<PathBuf> = None;
+    let absolute = if info.is_dir() {
+        if !cli.assume_yes {
+            if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                eprintln!("Error: use -y to share a folder in non-interactive mode.");
+                std::process::exit(2);
+            }
+            print!("Zip and share folder {}? [Y/n] ", absolute.display());
+            use std::io::Write;
+            std::io::stdout().flush()?;
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            if !matches!(
+                answer.trim().to_ascii_lowercase().as_str(),
+                "" | "y" | "yes"
+            ) {
+                println!("Cancelled.");
+                return Ok(());
+            }
+        }
+        let temp = paths::app_dir("temp")?;
+        let work = temp.join(format!("share-{}-", std::process::id()));
+        fs::create_dir_all(&work)?;
+        let zip_path = work.join(folder::zip_name(&absolute));
+        zip_cleanup = Some(work);
+        let (files, bytes) = folder::zip_folder(&absolute, &zip_path)?;
+        println!("Zipped {} file(s), {}.", files, crate::human_bytes(bytes));
+        zip_path
+    } else {
+        absolute
+    };
     let metadata = fs::metadata(&absolute)?;
-    let mut file = std::fs::File::open(&absolute)?;
-    let mut read_probe = [0u8; 1];
-    use std::io::Read;
-    let _ = file.read(&mut read_probe);
 
     let name = absolute
         .file_name()
@@ -155,6 +229,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  curl -o \"{}\" {link}", state.name);
     println!("  or open in a browser: {link}");
     println!("Press Ctrl+C to stop sharing early.");
+    let _ = logs::write_entry(logs::LogEntry {
+        time: chrono::Utc::now(),
+        event: "share".into(),
+        file: state.name.to_string(),
+        path: Some(state.path.display().to_string()),
+        client: None,
+        bytes: state.size,
+        status: Some(format!("for {}s", cli.duration)),
+    });
 
     let app = Router::new()
         .fallback(handle_request)
@@ -169,6 +252,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tokio::time::Instant::now() + Duration::from_secs(cli.duration)
             ) => {}
         }
+        if let Some(work) = zip_cleanup {
+            let _ = fs::remove_dir_all(work);
+        }
     };
 
     tokio::select! {
@@ -182,132 +268,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn run_pull(args: PullArgs) -> Result<(), Box<dyn std::error::Error>> {
-    if !(1..=16).contains(&args.connections) {
-        eprintln!("Error: -c must be between 1 and 16.");
-        std::process::exit(2);
-    }
-
-    let mut link = args.link.trim().to_owned();
-    if !link.contains("://") {
-        link = format!("http://{link}");
-    }
-    let url = reqwest::Url::parse(&link)
-        .map_err(|_| io::Error::other("that does not look like a throw link"))?;
-
-    let downloads = dirs::data_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("throw")
-        .join("downloads");
-    fs::create_dir_all(&downloads)?;
-
-    let fallback_name = url
-        .path_segments()
-        .and_then(|mut segments| segments.next_back())
-        .filter(|name| !name.is_empty())
-        .unwrap_or("download");
-    let fallback_name = safe_file_name(fallback_name);
-    let client = reqwest::Client::builder()
-        .user_agent(format!("throw/{}", env!("CARGO_PKG_VERSION")))
-        .build()?;
-
-    let mut name = fallback_name.clone();
-    let head = client.head(url.clone()).send().await?;
-    if !head.status().is_success() {
-        return Err(io::Error::other(format!(
-            "the sender refused the download: {}",
-            head.status()
-        ))
-        .into());
-    }
-    if let Some(disposition) = head.headers().get(reqwest::header::CONTENT_DISPOSITION) {
-        if let Some(sender_name) = disposition_name(disposition.to_str().ok()) {
-            name = sender_name;
-        }
-    }
-
-    let part = downloads.join(format!("{name}.part"));
-    let mut offset = fs::metadata(&part)
-        .map(|metadata| metadata.len())
-        .unwrap_or(0);
-    if offset > 0 {
-        println!("Resuming from {}...", human_bytes(offset));
-    }
-
-    let mut request = client.get(url);
-    if offset > 0 {
-        request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
-    }
-    let mut response = request.send().await?;
-
-    if response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-        fs::remove_file(&part).ok();
-        offset = 0;
-        response = client.get(response.url().clone()).send().await?;
-    }
-
-    let status = response.status();
-    let append = status == reqwest::StatusCode::PARTIAL_CONTENT;
-    if status != reqwest::StatusCode::OK && status != reqwest::StatusCode::PARTIAL_CONTENT {
-        return Err(io::Error::other(format!("the sender refused the download: {status}")).into());
-    }
-    if append {
-        if let Some(range) = response.headers().get(reqwest::header::CONTENT_RANGE) {
-            let range = range.to_str().unwrap_or("");
-            if !range.starts_with(&format!("bytes {offset}-")) {
-                fs::remove_file(&part).ok();
-                return Err(io::Error::other(
-                    "the sender returned an unexpected byte range; run the command again",
-                )
-                .into());
-            }
-        }
-    }
-
-    let mut options = tokio::fs::OpenOptions::new();
-    options.create(true).write(true);
-    if append {
-        options.append(true);
-    } else {
-        options.truncate(true);
-    }
-    let mut file = options.open(&part).await?;
-    use tokio::io::AsyncWriteExt;
-    let mut stream = response.bytes_stream();
-    let mut received = 0u64;
-    loop {
-        tokio::select! {
-            chunk = stream.next() => {
-                match chunk {
-                    Some(Ok(bytes)) => {
-                        use tokio::io::AsyncWriteExt;
-                        file.write_all(&bytes).await?;
-                        received += bytes.len() as u64;
-                    }
-                    Some(Err(error)) => {
-                        return Err(io::Error::other(format!("download interrupted: {error}")).into());
-                    }
-                    None => break,
-                }
-            }
-            _ = tokio::signal::ctrl_c() => {
-                file.flush().await?;
-                println!("\nStopped. {} saved so far; run the same command again to resume.",
-                    human_bytes(offset + received));
-                std::process::exit(130);
-            }
-        }
-    }
-    file.flush().await?;
-    drop(file);
-
-    let final_path = unique_path(&downloads, &name);
-    fs::rename(&part, &final_path)?;
-    println!(
-        "Downloaded {} ({}).",
-        final_path.file_name().unwrap_or_default().to_string_lossy(),
-        human_bytes(offset + received)
-    );
-    println!("Saved to: {}", final_path.display());
+    let path = pull::download(args.link, args.connections).await?;
+    println!("Saved to: {}", path.display());
     Ok(())
 }
 
