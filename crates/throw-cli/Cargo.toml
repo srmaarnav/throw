@@ -10,4 +10,12 @@ path = "src/main.rs"
 
 [dependencies]
 throw-core = { path = "../throw-core" }
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+hostname = "0.4"
+local-ip-address = "0.6"
+mime_guess = "2"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "time"] }
+tokio-util = { version = "0.7", features = ["io"] }
 

@@ -57,4 +57,3 @@ mod tests {
         assert_eq!(serde_json::from_str::<PullState>(&json).unwrap(), state);
     }
 }
-
