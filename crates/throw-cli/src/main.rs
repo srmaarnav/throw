@@ -10,13 +10,15 @@ use axum::{
     routing::get,
 };
 use clap::{Parser, Subcommand};
+use futures_util::StreamExt;
 use std::{
-    fs,
+    fs, io,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::Arc,
     time::Duration,
 };
+use throw_core::naming::{safe_file_name, unique_path};
 use throw_core::protocol::{DEFAULT_DURATION_SECONDS, DEFAULT_PORT};
 use tokio::net::TcpListener;
 
@@ -44,10 +46,19 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    Pull,
-    Stream,
+    Pull(PullArgs),
+    Stream(PullArgs),
     Logs,
     Update,
+}
+
+#[derive(Debug, clap::Args)]
+struct PullArgs {
+    #[arg(short = 'c', default_value_t = 1)]
+    connections: usize,
+
+    #[arg(value_name = "LINK")]
+    link: String,
 }
 
 #[derive(Clone)]
@@ -62,12 +73,19 @@ struct ShareState {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
-    if cli.command.is_some() {
-        println!(
-            "throw {}: subcommand is planned for a later slice",
-            env!("CARGO_PKG_VERSION")
-        );
-        return Ok(());
+    match cli.command {
+        Some(Command::Pull(args)) | Some(Command::Stream(args)) => {
+            return run_pull(args).await;
+        }
+        Some(Command::Logs) => {
+            println!("throw logs is planned for a later slice");
+            return Ok(());
+        }
+        Some(Command::Update) => {
+            println!("throw update is planned for a later slice");
+            return Ok(());
+        }
+        None => {}
     }
 
     let path = match cli.path {
@@ -163,6 +181,156 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+async fn run_pull(args: PullArgs) -> Result<(), Box<dyn std::error::Error>> {
+    if !(1..=16).contains(&args.connections) {
+        eprintln!("Error: -c must be between 1 and 16.");
+        std::process::exit(2);
+    }
+
+    let mut link = args.link.trim().to_owned();
+    if !link.contains("://") {
+        link = format!("http://{link}");
+    }
+    let url = reqwest::Url::parse(&link)
+        .map_err(|_| io::Error::other("that does not look like a throw link"))?;
+
+    let downloads = dirs::data_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("throw")
+        .join("downloads");
+    fs::create_dir_all(&downloads)?;
+
+    let fallback_name = url
+        .path_segments()
+        .and_then(|mut segments| segments.next_back())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("download");
+    let fallback_name = safe_file_name(fallback_name);
+    let client = reqwest::Client::builder()
+        .user_agent(format!("throw/{}", env!("CARGO_PKG_VERSION")))
+        .build()?;
+
+    let mut name = fallback_name.clone();
+    let head = client.head(url.clone()).send().await?;
+    if !head.status().is_success() {
+        return Err(io::Error::other(format!(
+            "the sender refused the download: {}",
+            head.status()
+        ))
+        .into());
+    }
+    if let Some(disposition) = head.headers().get(reqwest::header::CONTENT_DISPOSITION) {
+        if let Some(sender_name) = disposition_name(disposition.to_str().ok()) {
+            name = sender_name;
+        }
+    }
+
+    let part = downloads.join(format!("{name}.part"));
+    let mut offset = fs::metadata(&part)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    if offset > 0 {
+        println!("Resuming from {}...", human_bytes(offset));
+    }
+
+    let mut request = client.get(url);
+    if offset > 0 {
+        request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+    }
+    let mut response = request.send().await?;
+
+    if response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+        fs::remove_file(&part).ok();
+        offset = 0;
+        response = client.get(response.url().clone()).send().await?;
+    }
+
+    let status = response.status();
+    let append = status == reqwest::StatusCode::PARTIAL_CONTENT;
+    if status != reqwest::StatusCode::OK && status != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(io::Error::other(format!("the sender refused the download: {status}")).into());
+    }
+    if append {
+        if let Some(range) = response.headers().get(reqwest::header::CONTENT_RANGE) {
+            let range = range.to_str().unwrap_or("");
+            if !range.starts_with(&format!("bytes {offset}-")) {
+                fs::remove_file(&part).ok();
+                return Err(io::Error::other(
+                    "the sender returned an unexpected byte range; run the command again",
+                )
+                .into());
+            }
+        }
+    }
+
+    let mut options = tokio::fs::OpenOptions::new();
+    options.create(true).write(true);
+    if append {
+        options.append(true);
+    } else {
+        options.truncate(true);
+    }
+    let mut file = options.open(&part).await?;
+    use tokio::io::AsyncWriteExt;
+    let mut stream = response.bytes_stream();
+    let mut received = 0u64;
+    loop {
+        tokio::select! {
+            chunk = stream.next() => {
+                match chunk {
+                    Some(Ok(bytes)) => {
+                        use tokio::io::AsyncWriteExt;
+                        file.write_all(&bytes).await?;
+                        received += bytes.len() as u64;
+                    }
+                    Some(Err(error)) => {
+                        return Err(io::Error::other(format!("download interrupted: {error}")).into());
+                    }
+                    None => break,
+                }
+            }
+            _ = tokio::signal::ctrl_c() => {
+                file.flush().await?;
+                println!("\nStopped. {} saved so far; run the same command again to resume.",
+                    human_bytes(offset + received));
+                std::process::exit(130);
+            }
+        }
+    }
+    file.flush().await?;
+    drop(file);
+
+    let final_path = unique_path(&downloads, &name);
+    fs::rename(&part, &final_path)?;
+    println!(
+        "Downloaded {} ({}).",
+        final_path.file_name().unwrap_or_default().to_string_lossy(),
+        human_bytes(offset + received)
+    );
+    println!("Saved to: {}", final_path.display());
+    Ok(())
+}
+
+fn disposition_name(value: Option<&str>) -> Option<String> {
+    let value = value?;
+    for segment in value.split(';').skip(1) {
+        let segment = segment.trim();
+        if let Some(name) = segment.strip_prefix("filename=") {
+            let name = name.trim().trim_matches('"');
+            return Some(safe_file_name(name));
+        }
+        if let Some(name) = segment.strip_prefix("filename*=") {
+            let name = name
+                .trim()
+                .trim_matches('"')
+                .strip_prefix("UTF-8''")
+                .unwrap_or(name);
+            return Some(safe_file_name(name));
+        }
+    }
+    None
+}
+
 async fn handle_request(
     State(state): State<ShareState>,
     OriginalUri(uri): OriginalUri,
@@ -212,6 +380,10 @@ async fn handle_request(
     response.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
         HeaderValue::from_static("no-store"),
+    );
+    response.headers_mut().insert(
+        axum::http::header::ACCEPT_RANGES,
+        HeaderValue::from_static("bytes"),
     );
 
     if method == Method::HEAD {
