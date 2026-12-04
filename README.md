@@ -78,6 +78,8 @@ Remove-Item $installer
 ```
 
 Installers are provided for Linux, macOS, and Windows on amd64 and arm64.
+Linux release binaries are built on Ubuntu 22.04 and require glibc 2.35 or
+newer.
 You can also download a binary and `checksums.txt` from
 [GitHub Releases](https://github.com/srmaarnav/throw/releases).
 
@@ -105,9 +107,15 @@ throw --version
 | `throw logs --clear` | Clear the activity log. |
 | `throw update --check` | Check whether a newer GitHub release is available without installing it. |
 
-`-q` is accepted for command-line compatibility but currently has no effect:
-there is no live dashboard to hide. Folder sharing creates a temporary ZIP
-archive before serving it.
+In an interactive terminal, sharing and downloading show a live full-screen
+progress view. On the sender, it displays the share link, expiry countdown,
+active connections, and aggregate bytes sent. On the receiver, it displays
+download progress, speed, and ETA. Press `Ctrl+C` to stop the operation.
+
+Use `-q` when sharing to disable the full-screen view and keep plain terminal
+output. Non-interactive output is plain text automatically. Folder sharing
+creates a temporary ZIP archive before serving it; symbolic links inside the
+folder are skipped rather than followed.
 
 Downloads, logs, and temporary files are stored next to the executable when
 that location is writable; otherwise Throw uses the platform's user data
@@ -161,8 +169,7 @@ printed port.
 
 - Parallel downloads do not yet persist completed segment progress or retry
   failed segments.
-- The live transfer dashboard and richer cross-platform user experience are
-  not implemented.
+- The sender TUI reports aggregate activity rather than per-recipient progress.
 - `throw update` requires a release repository. Official release builds are
   configured for `srmaarnav/throw`; for a local build, set
   `THROW_REPOSITORY=srmaarnav/throw`.
