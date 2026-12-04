@@ -421,13 +421,15 @@ async fn handle_request(
     use tokio::io::AsyncReadExt;
     let progress = state.progress.clone();
     let active = progress.begin_transfer();
-    let stream = tokio_util::io::ReaderStream::new(file.take(length)).map(move |chunk| {
-        if let Ok(bytes) = &chunk {
-            progress.add_bytes(bytes.len() as u64);
-        }
-        let _active = &active;
-        chunk
-    });
+    let stream = tokio_util::io::ReaderStream::with_capacity(file.take(length), 64 * 1024).map(
+        move |chunk| {
+            if let Ok(bytes) = &chunk {
+                progress.add_bytes(bytes.len() as u64);
+            }
+            let _active = &active;
+            chunk
+        },
+    );
     let body = Body::from_stream(stream);
     *response.body_mut() = body;
     response.headers_mut().insert(
