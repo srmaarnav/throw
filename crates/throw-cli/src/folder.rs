@@ -1,36 +1,53 @@
 use std::fs::File;
 use std::io::BufWriter;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use throw_core::naming::safe_file_name;
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
 pub fn zip_name(folder: &Path) -> String {
     format!(
         "{}.zip",
-        folder.file_name().unwrap_or_default().to_string_lossy()
+        folder
+            .file_name()
+            .map(|name| safe_file_name(&name.to_string_lossy()))
+            .unwrap_or_else(|| "folder".to_owned())
     )
 }
 
 pub fn zip_folder(folder: &Path, destination: &Path) -> std::io::Result<(u64, u64)> {
     let file = File::create(destination)?;
     let mut zip = ZipWriter::new(BufWriter::new(file));
-    let root = folder.file_name().unwrap_or_default().to_string_lossy();
+    let root = folder
+        .file_name()
+        .map(|name| safe_file_name(&name.to_string_lossy()))
+        .unwrap_or_else(|| "folder".to_owned());
     let mut files = 0u64;
     let mut bytes = 0u64;
-    for entry in walkdir(folder)? {
-        let relative = entry.strip_prefix(folder).unwrap_or(&entry);
-        let name = if relative.as_os_str().is_empty() {
-            format!("{root}/")
-        } else {
-            format!("{root}/{}", relative.to_string_lossy().replace('\\', "/"))
+    zip.add_directory(format!("{root}/"), SimpleFileOptions::default())?;
+
+    let mut directories = vec![std::fs::read_dir(folder)?];
+    while let Some(entries) = directories.last_mut() {
+        let Some(entry) = entries.next() else {
+            directories.pop();
+            continue;
         };
-        if entry.is_dir() {
-            zip.add_directory(name, SimpleFileOptions::default())?;
+        let entry = entry?;
+        let entry_path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
             continue;
         }
-        if entry.is_file() {
+        let relative = entry_path
+            .strip_prefix(folder)
+            .map_err(std::io::Error::other)?;
+        let name = format!("{root}/{}", relative.to_string_lossy().replace('\\', "/"));
+        if file_type.is_dir() {
+            zip.add_directory(format!("{name}/"), SimpleFileOptions::default())?;
+            directories.push(std::fs::read_dir(entry_path)?);
+        } else if file_type.is_file() {
             zip.start_file(name, SimpleFileOptions::default())?;
-            let mut input = File::open(&entry)?;
+            let mut input = File::open(entry_path)?;
             let copied = std::io::copy(&mut input, &mut zip)?;
             bytes += copied;
             files += 1;
@@ -38,21 +55,6 @@ pub fn zip_folder(folder: &Path, destination: &Path) -> std::io::Result<(u64, u6
     }
     zip.finish()?;
     Ok((files, bytes))
-}
-
-fn walkdir(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
-    fn visit(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
-        out.push(path.to_owned());
-        if path.is_dir() {
-            for entry in std::fs::read_dir(path)? {
-                visit(&entry?.path(), out)?;
-            }
-        }
-        Ok(())
-    }
-    let mut out = Vec::new();
-    visit(folder, &mut out)?;
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -70,5 +72,26 @@ mod tests {
         assert_eq!(files, 1);
         assert_eq!(bytes, 5);
         assert!(output.is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_symlinks_outside_the_shared_folder() {
+        use std::os::unix::fs::symlink;
+        use zip::ZipArchive;
+
+        let source = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), b"secret").unwrap();
+        symlink(outside.path(), source.path().join("outside")).unwrap();
+        symlink(source.path(), source.path().join("loop")).unwrap();
+
+        let output = destination.path().join("folder.zip");
+        zip_folder(source.path(), &output).unwrap();
+        let mut archive = ZipArchive::new(File::open(output).unwrap()).unwrap();
+
+        assert_eq!(archive.len(), 1);
+        assert!(archive.by_name("outside/secret.txt").is_err());
     }
 }

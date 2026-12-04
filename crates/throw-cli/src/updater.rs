@@ -1,4 +1,14 @@
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::path::PathBuf;
+
+struct TemporaryFile(PathBuf);
+
+impl Drop for TemporaryFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct Release {
@@ -109,30 +119,32 @@ pub async fn run(check_only: bool, yes: bool) -> Result<(), Box<dyn std::error::
         format!(".throw-update-{}", std::process::id())
     };
     let temp = exe.with_file_name(temp_name);
-    let mut file = std::fs::File::create(&temp)?;
+    let _temp_file = TemporaryFile(temp.clone());
     let response = client
         .get(&asset.browser_download_url)
         .send()
         .await?
         .error_for_status()?;
-    let bytes = response.bytes().await?;
-    use sha2::{Digest, Sha256};
-    let actual = format!("{:x}", Sha256::digest(&bytes));
+    let mut response = response;
+    let mut file = tokio::fs::File::create(&temp).await?;
+    let mut hasher = Sha256::new();
+    use tokio::io::AsyncWriteExt;
+    while let Some(chunk) = response.chunk().await? {
+        hasher.update(&chunk);
+        file.write_all(&chunk).await?;
+    }
+    file.flush().await?;
+    drop(file);
+    let actual = format!("{:x}", hasher.finalize());
     if actual != expected {
-        std::fs::remove_file(&temp).ok();
         return Err(std::io::Error::other("download checksum did not match checksums.txt").into());
     }
-    use std::io::Write;
-    file.write_all(&bytes)?;
-    file.flush()?;
-    drop(file);
     #[cfg(unix)]
     std::fs::set_permissions(&temp, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
     let output = std::process::Command::new(&temp)
         .arg("--version")
         .output()?;
     if !output.status.success() {
-        std::fs::remove_file(temp).ok();
         return Err(std::io::Error::other("downloaded executable failed validation").into());
     }
     #[cfg(windows)]

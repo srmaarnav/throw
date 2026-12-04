@@ -20,11 +20,12 @@ pub fn safe_file_name(name: &str) -> String {
         name
     };
 
-    let stem = Path::new(name)
-        .extension()
-        .and_then(OsStr::to_str)
-        .map(|ext| name[..name.len() - ext.len() - 1].to_ascii_uppercase())
-        .unwrap_or_else(|| name.to_ascii_uppercase());
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
     if matches!(
         stem.as_str(),
         "CON"
@@ -88,6 +89,7 @@ mod tests {
     fn sanitizes_paths_and_reserved_names() {
         assert_eq!(safe_file_name("../bad:file?.txt"), "bad_file_.txt");
         assert_eq!(safe_file_name("CON.txt"), "_CON.txt");
+        assert_eq!(safe_file_name("CON.backup.txt"), "_CON.backup.txt");
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use futures_util::StreamExt;
-use std::{fs, io, path::PathBuf};
+use std::{fs, io, io::IsTerminal, path::PathBuf};
 use throw_core::naming::{safe_file_name, unique_path};
 
 pub async fn download(
@@ -38,25 +38,44 @@ pub async fn download(
     {
         name = parsed;
     }
-    let size = head.content_length();
+    let size = content_length(head.headers());
+    let progress = crate::ui::TransferProgress::receiving(name.clone(), url.to_string(), size);
     let ranges = head
         .headers()
         .get(reqwest::header::ACCEPT_RANGES)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.eq_ignore_ascii_case("bytes"));
 
-    if connections > 1 && ranges && size.is_some_and(|size| size > 8 * 1024 * 1024) {
-        return parallel_download(
-            client,
-            url,
-            downloads,
-            name,
-            size.unwrap_or_default(),
-            connections,
-        )
-        .await;
+    if !std::io::stdout().is_terminal() {
+        println!("Receiving {}...", name);
     }
-    single_download(client, url, downloads, name).await
+    let task_progress = progress.clone();
+    let transfer = async move {
+        let download = async {
+            if connections > 1 && ranges && size.is_some_and(|size| size > 8 * 1024 * 1024) {
+                parallel_download(
+                    client,
+                    url,
+                    downloads,
+                    name,
+                    size.unwrap_or_default(),
+                    connections,
+                    task_progress,
+                )
+                .await
+            } else {
+                single_download(client, url, downloads, name, size, task_progress).await
+            }
+        };
+        tokio::select! {
+            result = download => result,
+            signal = tokio::signal::ctrl_c() => {
+                signal?;
+                Err(io::Error::new(io::ErrorKind::Interrupted, "download interrupted").into())
+            }
+        }
+    };
+    crate::ui::run(progress, true, transfer).await
 }
 
 async fn single_download(
@@ -64,12 +83,15 @@ async fn single_download(
     url: reqwest::Url,
     downloads: PathBuf,
     name: String,
+    total_size: Option<u64>,
+    progress: crate::ui::TransferProgress,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let part = downloads.join(format!("{name}.part"));
     let mut offset = fs::metadata(&part)
         .map(|metadata| metadata.len())
         .unwrap_or(0);
-    if offset > 0 {
+    progress.set_transferred(offset);
+    if offset > 0 && !std::io::stdout().is_terminal() {
         println!("Resuming from {}...", crate::human_bytes(offset));
     }
     let mut request = client.get(url);
@@ -77,12 +99,40 @@ async fn single_download(
         request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
     }
     let mut response = request.send().await?;
-    if response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-        fs::remove_file(&part).ok();
+    if response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && offset > 0 {
+        let url = response.url().clone();
+        fs::remove_file(&part)?;
+        drop(response);
         offset = 0;
-        response = client.get(response.url().clone()).send().await?;
+        progress.set_transferred(0);
+        response = client.get(url).send().await?;
     }
-    let append = response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+    let status = response.status();
+    let (append, expected_bytes) = if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        let (start, end, total) = parse_content_range(
+            response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok()),
+        )
+        .ok_or_else(|| io::Error::other("sender returned an invalid Content-Range"))?;
+        if start != offset || end < start || total_size.is_some_and(|size| total != Some(size)) {
+            return Err(io::Error::other("sender returned a mismatched Content-Range").into());
+        }
+        if total.is_some_and(|size| end.checked_add(1) != Some(size)) {
+            return Err(io::Error::other("sender returned an incomplete byte range").into());
+        }
+        (true, Some(end - start + 1))
+    } else if status == reqwest::StatusCode::OK {
+        offset = 0;
+        progress.set_transferred(0);
+        (
+            false,
+            total_size.or_else(|| content_length(response.headers())),
+        )
+    } else {
+        return Err(io::Error::other(format!("sender refused download: {status}")).into());
+    };
     let mut options = tokio::fs::OpenOptions::new();
     options.create(true).write(true);
     if append {
@@ -92,23 +142,26 @@ async fn single_download(
     }
     let mut file = options.open(&part).await?;
     use tokio::io::AsyncWriteExt;
+    let _active = progress.begin_transfer();
     let mut stream = response.bytes_stream();
     let mut received = 0u64;
     while let Some(chunk) = stream.next().await {
         let bytes = chunk?;
         file.write_all(&bytes).await?;
         received += bytes.len() as u64;
+        progress.add_bytes(bytes.len() as u64);
+    }
+    if expected_bytes.is_some_and(|expected| received != expected) {
+        return Err(io::Error::other(format!(
+            "download ended early: received {received} of {} bytes",
+            expected_bytes.unwrap_or_default()
+        ))
+        .into());
     }
     file.flush().await?;
     drop(file);
     let final_path = unique_path(&downloads, &name);
     fs::rename(&part, &final_path)?;
-    println!(
-        "Downloaded {} ({}).",
-        final_path.file_name().unwrap_or_default().to_string_lossy(),
-        crate::human_bytes(offset + received)
-    );
-    println!("Saved to: {}", final_path.display());
     let _ = crate::logs::write_entry(crate::logs::LogEntry {
         time: chrono::Utc::now(),
         event: "pull".into(),
@@ -128,9 +181,9 @@ async fn parallel_download(
     name: String,
     size: u64,
     connections: usize,
+    progress: crate::ui::TransferProgress,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let part = downloads.join(format!("{name}.part"));
-    let state_path = downloads.join(format!("{name}.part.state"));
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -158,8 +211,11 @@ async fn parallel_download(
         let client = client.clone();
         let url = url.clone();
         let part = part.clone();
+        let progress = progress.clone();
         workers.push(tokio::spawn(async move {
-            let range = format!("bytes={start}-{}", end.saturating_sub(1));
+            let end_inclusive = end - 1;
+            let expected = end - start;
+            let range = format!("bytes={start}-{end_inclusive}");
             let response = client
                 .get(url)
                 .header(reqwest::header::RANGE, range)
@@ -170,51 +226,66 @@ async fn parallel_download(
             if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
                 return Err(io::Error::other("sender did not return a byte range"));
             }
+            if !content_range_matches(
+                response
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|value| value.to_str().ok()),
+                start,
+                end_inclusive,
+                size,
+            ) {
+                return Err(io::Error::other(
+                    "sender returned a mismatched Content-Range",
+                ));
+            }
+            let _active = progress.begin_transfer();
             let offset = start;
             let mut stream = response.bytes_stream();
             let mut position = offset;
-            let mut file = std::fs::OpenOptions::new()
+            let mut received = 0u64;
+            let mut file = tokio::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
-                .open(part)?;
+                .open(part)
+                .await?;
+            use tokio::io::{AsyncSeekExt, AsyncWriteExt};
             while let Some(chunk) = stream.next().await {
-                use std::io::{Seek, SeekFrom, Write};
                 let chunk = chunk.map_err(io::Error::other)?;
-                file.seek(SeekFrom::Start(position))?;
-                file.write_all(&chunk)?;
+                file.seek(std::io::SeekFrom::Start(position)).await?;
+                file.write_all(&chunk).await?;
                 position += chunk.len() as u64;
+                received += chunk.len() as u64;
+                progress.add_bytes(chunk.len() as u64);
+                if received > expected {
+                    return Err(io::Error::other(
+                        "sender returned more bytes than requested",
+                    ));
+                }
             }
+            if received != expected {
+                return Err(io::Error::other(format!(
+                    "range ended early: received {received} of {expected} bytes"
+                )));
+            }
+            file.flush().await?;
             Ok::<(), io::Error>(())
         }));
     }
-    let mut failed = false;
+    let mut failure = None;
     for worker in workers {
-        if worker.await.is_err() {
-            failed = true;
+        match worker.await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                failure.get_or_insert_with(|| error.to_string());
+            }
+            Err(error) => {
+                failure.get_or_insert_with(|| format!("range worker failed: {error}"));
+            }
         }
     }
-    if failed {
-        let state = throw_core::protocol::PullState {
-            size: size as i64,
-            modified: String::new(),
-            segments: (0..count)
-                .map(|index| {
-                    let start = index as i64 * (size / count as u64) as i64;
-                    let end = if index + 1 == count {
-                        size as i64
-                    } else {
-                        start + (size / count as u64) as i64
-                    };
-                    [start, end, 0]
-                })
-                .collect(),
-        };
-        fs::write(state_path, serde_json::to_vec(&state)?)?;
-    } else {
-        fs::remove_file(state_path).ok();
-    }
-    if failed {
-        return Err(io::Error::other("one or more parallel ranges failed").into());
+    if let Some(error) = failure {
+        return Err(io::Error::other(format!("parallel download failed: {error}")).into());
     }
     drop(file);
     let notify = client
@@ -228,12 +299,6 @@ async fn parallel_download(
     }
     let final_path = unique_path(&downloads, &name);
     fs::rename(&part, &final_path)?;
-    println!(
-        "Downloaded {} ({}).",
-        final_path.file_name().unwrap_or_default().to_string_lossy(),
-        crate::human_bytes(size)
-    );
-    println!("Saved to: {}", final_path.display());
     let _ = crate::logs::write_entry(crate::logs::LogEntry {
         time: chrono::Utc::now(),
         event: "pull".into(),
@@ -244,4 +309,58 @@ async fn parallel_download(
         status: Some(format!("completed over {connections} connections")),
     });
     Ok(final_path)
+}
+
+fn parse_content_range(value: Option<&str>) -> Option<(u64, u64, Option<u64>)> {
+    let (unit, value) = value?.split_once(' ')?;
+    if unit != "bytes" {
+        return None;
+    }
+    let (range, total) = value.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    Some((
+        start.parse().ok()?,
+        end.parse().ok()?,
+        if total == "*" {
+            None
+        } else {
+            Some(total.parse().ok()?)
+        },
+    ))
+}
+
+fn content_length(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()
+}
+
+fn content_range_matches(value: Option<&str>, start: u64, end: u64, total: u64) -> bool {
+    parse_content_range(value) == Some((start, end, Some(total)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{content_length, content_range_matches, parse_content_range};
+
+    #[test]
+    fn parses_and_checks_content_ranges() {
+        assert_eq!(
+            parse_content_range(Some("bytes 5-9/20")),
+            Some((5, 9, Some(20)))
+        );
+        assert_eq!(parse_content_range(Some("bytes 5-9/*")), Some((5, 9, None)));
+        assert!(content_range_matches(Some("bytes 5-9/20"), 5, 9, 20));
+        assert!(!content_range_matches(Some("bytes 5-8/20"), 5, 9, 20));
+    }
+
+    #[test]
+    fn reads_content_length_from_headers() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::CONTENT_LENGTH, "25".parse().unwrap());
+        assert_eq!(content_length(&headers), Some(25));
+    }
 }

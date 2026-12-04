@@ -10,8 +10,10 @@ use axum::{
     routing::get,
 };
 use clap::{Parser, Subcommand};
+use futures_util::StreamExt;
 use std::{
     fs,
+    io::IsTerminal,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::Arc,
@@ -25,6 +27,7 @@ mod folder;
 mod logs;
 mod paths;
 mod pull;
+mod ui;
 mod updater;
 
 #[derive(Debug, Parser)]
@@ -98,6 +101,15 @@ struct ShareState {
     size: u64,
     expires_at: std::time::Instant,
     url_path: Arc<str>,
+    progress: ui::TransferProgress,
+}
+
+struct TemporaryDirectory(PathBuf);
+
+impl Drop for TemporaryDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 #[tokio::main]
@@ -115,9 +127,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if args.path {
                 println!("{}", logs::log_file()?.display());
             } else if args.clear {
-                if let Ok(path) = logs::log_file() {
-                    fs::write(path, "")?;
-                }
+                fs::write(logs::log_file()?, "")?;
                 println!("Log cleared.");
             } else {
                 for entry in logs::read_entries(Some(args.count))? {
@@ -152,7 +162,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let absolute = fs::canonicalize(&path)?;
     let info = fs::metadata(&absolute)?;
-    let mut zip_cleanup: Option<PathBuf> = None;
+    let mut zip_cleanup: Option<TemporaryDirectory> = None;
     let absolute = if info.is_dir() {
         if !cli.assume_yes {
             if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
@@ -176,7 +186,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let work = temp.join(format!("share-{}-", std::process::id()));
         fs::create_dir_all(&work)?;
         let zip_path = work.join(folder::zip_name(&absolute));
-        zip_cleanup = Some(work);
+        zip_cleanup = Some(TemporaryDirectory(work));
         let (files, bytes) = folder::zip_folder(&absolute, &zip_path)?;
         println!("Zipped {} file(s), {}.", files, crate::human_bytes(bytes));
         zip_path
@@ -199,36 +209,49 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         throw_core::protocol::percent_encode_path_segment(&hostname),
         throw_core::protocol::percent_encode_path_segment(&name)
     ));
+    let mut used_fallback_port = false;
+    let listener = match TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], cli.port))).await {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+            used_fallback_port = true;
+            TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], 0))).await?
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let actual_port = listener.local_addr()?.port();
+    let ip = local_ip_address::local_ip().map_err(|error| {
+        std::io::Error::other(format!("could not determine local IP address: {error}"))
+    })?;
+    let link = format!("http://{}:{actual_port}{url_path}", format_url_host(ip));
+    let duration = Duration::from_secs(cli.duration);
+    let expires_at = std::time::Instant::now() + duration;
+    let progress =
+        ui::TransferProgress::sharing(name.clone(), link.clone(), metadata.len(), duration);
     let state = ShareState {
         path: Arc::new(absolute),
         name: Arc::from(name.as_str()),
         size: metadata.len(),
-        expires_at: std::time::Instant::now() + Duration::from_secs(cli.duration),
+        expires_at,
         url_path,
+        progress: progress.clone(),
     };
-
-    let listener = match TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], cli.port))).await {
-        Ok(listener) => listener,
-        Err(_) => {
+    let show_tui = !cli.quiet && std::io::stdout().is_terminal();
+    if !show_tui {
+        if used_fallback_port {
             println!("Port {} is busy, picking a free port instead...", cli.port);
-            TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], 0))).await?
         }
-    };
-    let actual_port = listener.local_addr()?.port();
-    let ip = local_ip_address::local_ip().unwrap_or(IpAddr::from([127, 0, 0, 1]));
-    let link = format!("http://{ip}:{actual_port}{}", state.url_path);
-
-    println!(
-        "Sharing {} ({}) for {}.",
-        state.name,
-        human_bytes(state.size),
-        Duration::from_secs(cli.duration).as_secs().to_string() + "s"
-    );
-    println!("Download it from another device on the same network with:");
-    println!("  throw pull {link}");
-    println!("  curl -o \"{}\" {link}", state.name);
-    println!("  or open in a browser: {link}");
-    println!("Press Ctrl+C to stop sharing early.");
+        println!(
+            "Sharing {} ({}) for {}s.",
+            state.name,
+            human_bytes(state.size),
+            cli.duration
+        );
+        println!("Download it from another device on the same network with:");
+        println!("  throw pull {link}");
+        println!("  curl -o \"{}\" {link}", state.name);
+        println!("  or open in a browser: {link}");
+        println!("Press Ctrl+C to stop sharing early.");
+    }
     let _ = logs::write_entry(logs::LogEntry {
         time: chrono::Utc::now(),
         event: "share".into(),
@@ -245,24 +268,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_state(state.clone());
 
     let server = axum::serve(listener, app);
-    let shutdown = async {
+    let shutdown = async move {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
-            _ = tokio::time::sleep_until(
-                tokio::time::Instant::now() + Duration::from_secs(cli.duration)
-            ) => {}
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(expires_at)) => {}
         }
-        if let Some(work) = zip_cleanup {
-            let _ = fs::remove_dir_all(work);
-        }
+        drop(zip_cleanup);
     };
 
-    tokio::select! {
-        result = server => {
-            result?;
+    let server_task = async move {
+        tokio::select! {
+            result = server => result?,
+            _ = shutdown => {}
         }
-        _ = shutdown => {}
-    }
+        Ok::<(), Box<dyn std::error::Error>>(())
+    };
+    ui::run(progress, show_tui, server_task).await?;
     println!("Done.");
     Ok(())
 }
@@ -293,6 +314,13 @@ fn disposition_name(value: Option<&str>) -> Option<String> {
     None
 }
 
+fn format_url_host(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+    }
+}
+
 async fn handle_request(
     State(state): State<ShareState>,
     OriginalUri(uri): OriginalUri,
@@ -316,7 +344,7 @@ async fn handle_request(
         return response;
     }
 
-    let file_metadata = match fs::metadata(state.path.as_ref()) {
+    let file_metadata = match tokio::fs::metadata(state.path.as_ref()).await {
         Ok(metadata) => metadata,
         Err(_) => {
             return text_response(
@@ -391,7 +419,15 @@ async fn handle_request(
         }
     }
     use tokio::io::AsyncReadExt;
-    let stream = tokio_util::io::ReaderStream::new(file.take(length));
+    let progress = state.progress.clone();
+    let active = progress.begin_transfer();
+    let stream = tokio_util::io::ReaderStream::new(file.take(length)).map(move |chunk| {
+        if let Ok(bytes) = &chunk {
+            progress.add_bytes(bytes.len() as u64);
+        }
+        let _active = &active;
+        chunk
+    });
     let body = Body::from_stream(stream);
     *response.body_mut() = body;
     response.headers_mut().insert(
@@ -484,5 +520,17 @@ mod tests {
         assert_eq!(parse_range(Some("bytes=100-"), 100), Err(()));
         assert_eq!(parse_range(Some("items=0-1"), 100), Err(()));
         assert_eq!(parse_range(Some("bytes=20-10"), 100), Err(()));
+    }
+
+    #[test]
+    fn formats_ipv6_hosts_for_urls() {
+        assert_eq!(
+            super::format_url_host("192.0.2.1".parse().unwrap()),
+            "192.0.2.1"
+        );
+        assert_eq!(
+            super::format_url_host("2001:db8::1".parse().unwrap()),
+            "[2001:db8::1]"
+        );
     }
 }
