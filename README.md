@@ -1,139 +1,224 @@
 # Throw
 
-Throw is a standalone Rust command-line application for sharing files directly
-between devices on a local network. The sender runs a temporary HTTP server;
-receivers can use Throw, `curl`, or a web browser. There is no account, cloud
-storage, or central transfer service.
+[![CI](https://github.com/srmaarnav/throw/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/srmaarnav/throw/actions/workflows/ci.yml)
 
-The original MIT-licensed Toss repository is kept in `toss/` as a local,
-untouched compatibility reference. It is excluded from this repository's Git
-history.
+Throw is a standalone Rust command-line app for transferring files directly
+between devices on a local network. The sender serves a file over HTTP; the
+receiver downloads it with Throw, `curl`, or a web browser. There is no account,
+cloud storage, or central transfer service.
 
-## What works today
+> **Network security:** transfers use plain HTTP and the share server listens
+> on all network interfaces. There is no authentication or encryption. Share
+> only on a trusted network, send links only to intended recipients, and do not
+> expose the listening port to the public internet.
 
-- Share one file over HTTP, streaming from disk.
-- Share a folder by creating a temporary ZIP (`-y` skips confirmation).
-- Choose an expiry duration and port; a busy port falls back to a free one.
-- Download with `throw pull` or `throw stream`.
-- Resume a single-stream download from its `.part` file when the sender supports
-  HTTP Range requests.
-- Use multiple HTTP Range requests for files larger than 8 MiB (`-c` sets the
-  connection count, 4 by default).
-- Inspect and clear local JSON-lines activity logs.
-- Use the binary independently of the Go Toss application. Throw and Toss also
-  interoperate over their shared HTTP file protocol.
+## Contents
 
-Parallel pulls currently do not persist completed segment progress or retry
-failed segments. The live transfer dashboard and richer cross-platform UX are
-still being developed. `-q` is accepted for CLI compatibility but has no
-dashboard to suppress yet. `throw update` is available in release builds
-configured for this GitHub repository; local builds need
-`THROW_REPOSITORY=OWNER/REPO`.
+- [Quick start](#quick-start)
+- [Install](#install)
+- [Commands](#commands)
+- [How transfers work](#how-transfers-work)
+- [Network security](#network-security)
+- [Troubleshooting](#troubleshooting)
+- [Limitations](#limitations)
+- [Build from source](#build-from-source)
+- [Releases](#releases)
+- [Development and tests](#development-and-tests)
+- [License](#license)
 
-## Usage
+## Quick start
+
+Install the latest release:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/srmaarnav/throw/main/install.sh \
+  | THROW_REPOSITORY=srmaarnav/throw sh
+```
+
+Share a file:
+
+```sh
+throw ./report.pdf
+```
+
+Throw prints a link for devices that can reach the sender on the same local
+network. On the receiving device, download it with:
+
+```sh
+throw pull 'http://SENDER_IP:8080/DEVICE/download/report.pdf'
+```
+
+You can also open the link in a browser or use `curl`:
+
+```sh
+curl -C - -o report.pdf 'http://SENDER_IP:8080/DEVICE/download/report.pdf'
+```
+
+Replace the example link with the exact URL printed by Throw.
+
+## Install
+
+### Linux and macOS
+
+The installer detects the operating system and CPU architecture, downloads the
+matching release asset, verifies its SHA-256 checksum, and installs `throw`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/srmaarnav/throw/main/install.sh \
+  | THROW_REPOSITORY=srmaarnav/throw sh
+```
+
+### Windows PowerShell
+
+```powershell
+$installer = Join-Path $env:TEMP "throw-install.ps1"
+Invoke-WebRequest https://raw.githubusercontent.com/srmaarnav/throw/main/install.ps1 -OutFile $installer
+& $installer -Repository srmaarnav/throw
+Remove-Item $installer
+```
+
+Installers are provided for Linux, macOS, and Windows on amd64 and arm64.
+You can also download a binary and `checksums.txt` from
+[GitHub Releases](https://github.com/srmaarnav/throw/releases).
+
+## Commands
 
 ```text
-throw [-t seconds] [-p port] [-q] [-y] <file|folder>
+throw [-t seconds] [-p port] [-q] [-y] <file-or-folder>
 throw pull [-c 1-16] <link>
 throw stream [-c 1-16] <link>
 throw logs [-n count] [--path] [--clear]
 throw update [--check] [-y]
-throw -v
+throw --version
 ```
 
-Examples:
+| Command | Description |
+| --- | --- |
+| `throw <file>` | Share a file. The link expires after 300 seconds by default. |
+| `throw -t 600 -p 9000 <file>` | Share for 600 seconds, preferring port 9000. The default port is 8080; if the selected port is busy, Throw picks a free one. |
+| `throw -y <folder>` | Zip a folder and share the archive without an interactive confirmation. |
+| `throw pull <link>` | Download a link to Throw's downloads directory. |
+| `throw stream <link>` | Compatibility alias for `pull`. |
+| `throw pull -c 8 <link>` | Request up to eight connections for a sufficiently large, Range-capable file. |
+| `throw logs -n 50` | Show the most recent 50 local activity records. |
+| `throw logs --path` | Print the activity log path. |
+| `throw logs --clear` | Clear the activity log. |
+| `throw update --check` | Check whether a newer GitHub release is available without installing it. |
 
-```sh
-throw report.pdf
-throw -t 600 -p 9000 report.pdf
-throw -y photos
-throw pull -c 8 http://192.168.1.20:8080/laptop/download/report.pdf
-curl -C - -o report.pdf http://192.168.1.20:8080/laptop/download/report.pdf
-throw logs -n 50
-```
+`-q` is accepted for command-line compatibility but currently has no effect:
+there is no live dashboard to hide. Folder sharing creates a temporary ZIP
+archive before serving it.
 
-The downloads, logs, and temporary ZIP files are stored next to the executable
-when that location is writable; otherwise Throw uses the platform's user data
+Downloads, logs, and temporary files are stored next to the executable when
+that location is writable; otherwise Throw uses the platform's user data
 directory.
 
-## Install a release
+## How transfers work
 
-After this repository is published, replace `OWNER/REPO` with its GitHub path.
-The installer selects the OS and architecture and verifies the release
-`checksums.txt` before installing.
+1. The sender starts a temporary HTTP server and prints a device-accessible
+   link. The server stops when its expiry time is reached or the process exits.
+2. The receiver requests the file directly from the sender. No file is uploaded
+   to an intermediary.
+3. Throw streams data to disk. A single-connection download can resume from
+   its `.part` file when the sender supports HTTP Range requests.
+4. For files larger than 8 MiB, Throw can request multiple HTTP byte ranges
+   (`-c` controls the requested connection count, from 1 to 16; the default is
+   4).
 
-Linux and macOS:
+Throw works independently of the original Go Toss application. Both programs
+can also interoperate using their shared HTTP file protocol. The Toss reference
+code is kept locally in `toss/` and excluded from this repository's Git
+history.
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/OWNER/REPO/main/install.sh \
-  | THROW_REPOSITORY=OWNER/REPO sh
-```
+## Network security
 
-Windows PowerShell:
+The share server binds to all network interfaces. Transfers use plain HTTP:
+there is no encryption, account, or authentication. Anyone who can reach the
+server and obtains the link can access the shared file until the share expires
+or the sender exits Throw.
 
-```powershell
-$installer = Join-Path $env:TEMP "throw-install.ps1"
-Invoke-WebRequest https://raw.githubusercontent.com/OWNER/REPO/main/install.ps1 -OutFile $installer
-& $installer -Repository OWNER/REPO
-Remove-Item $installer
-```
+Use Throw only on a trusted network, share links with intended recipients, and
+avoid sharing sensitive files over networks you do not control. Do not forward
+the listening port from a router or expose it directly to the public internet.
+If a receiver cannot connect, check that both devices are on a network that
+allows device-to-device traffic and that the sender's firewall permits the
+printed port.
 
-Or download the platform binary and `checksums.txt` directly from the
-[GitHub Releases](https://github.com/OWNER/REPO/releases) page.
+## Troubleshooting
+
+- **The link does not open:** use the exact URL Throw printed, not `localhost`
+  or `127.0.0.1` on the receiving device. Confirm both devices can communicate
+  on the local network and check the sender's firewall.
+- **The port differs from the requested port:** it was already in use; Throw
+  selected a free port and printed the link with that port.
+- **The link stopped working:** the share expired after its configured
+  duration, or the sender process exited. Start a new share and send its new
+  link.
+- **`throw update` cannot find a repository:** set
+  `THROW_REPOSITORY=srmaarnav/throw` for local builds.
+
+## Limitations
+
+- Parallel downloads do not yet persist completed segment progress or retry
+  failed segments.
+- The live transfer dashboard and richer cross-platform user experience are
+  not implemented.
+- `throw update` requires a release repository. Official release builds are
+  configured for `srmaarnav/throw`; for a local build, set
+  `THROW_REPOSITORY=srmaarnav/throw`.
+- Transfers are unauthenticated and unencrypted HTTP. See
+  [Network security](#network-security) before sharing.
 
 ## Build from source
 
-Requirements: Rust stable toolchain and Cargo.
+Requirements: Git, the stable Rust toolchain, and Cargo.
 
 ```sh
+git clone https://github.com/srmaarnav/throw.git
+cd throw
 cargo build --release -p throw-cli
 ./target/release/throw --help
 ```
 
-Local file sharing and pulling work without publishing a release. Automatic
-updates require the release repository to be configured:
+The binary is written to `target/release/throw` (or `throw.exe` on Windows).
+Sharing and downloading work without a GitHub account or published release.
+Only automatic updates require a configured release repository:
 
 ```sh
-THROW_REPOSITORY=OWNER/REPO cargo run --release -p throw-cli -- update --check
+THROW_REPOSITORY=srmaarnav/throw cargo run --release -p throw-cli -- update --check
 ```
 
-## Publish releases and documentation
+## Releases
 
-The [Release & Pages workflow](.github/workflows/release.yml):
+The [Release workflow](.github/workflows/release.yml) runs on pushes to `main`
+and can also be started manually from the GitHub Actions tab. It:
 
-1. Checks formatting, Clippy, and tests.
-2. Deploys the static `docs/` site to GitHub Pages on every push to `main`.
-3. Builds Linux, macOS, and Windows binaries for amd64 and arm64 when the
-   `throw-cli` version has no matching `vX.Y.Z` tag.
-4. Publishes `linux-X.Y.Z`, `darwin-X.Y.Z`, and `win-X.Y.Z` platform releases,
-   plus a combined `vX.Y.Z` release marked latest.
-5. Publishes SHA-256 checksums used by both installers and `throw update`.
+1. Checks formatting and runs the workspace tests.
+2. Reads the `throw-cli` version from `crates/throw-cli/Cargo.toml`.
+3. Builds Linux, macOS, and Windows binaries for amd64 and arm64 when there is
+   no existing `vX.Y.Z` release.
+4. Publishes platform-specific releases (`linux-X.Y.Z`, `darwin-X.Y.Z`, and
+   `win-X.Y.Z`) and a combined `vX.Y.Z` release marked latest.
+5. Attaches SHA-256 checksums used by the installers and `throw update`.
 
-To publish a release:
+To publish a new release, set a new stable `X.Y.Z` version in
+`crates/throw-cli/Cargo.toml`, run the development checks, then commit and push
+the change to `main`. A push without a version bump still runs checks but does
+not create another release when the matching `vX.Y.Z` release already exists.
 
-1. Set the version in `crates/throw-cli/Cargo.toml` to a new stable
-   `X.Y.Z` version.
-2. Run the development checks below, commit the version bump, and push or merge
-   it to `main`.
-3. In repository Settings → Pages, select **GitHub Actions** as the publishing
-   source once.
-4. Review the Release & Pages workflow and the generated release assets.
-
-Pushing to `main` without changing the version still validates the code and
-deploys the documentation, but does not publish another release.
-
-## Development checks
+## Development and tests
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --release --workspace
 tests/e2e.sh
 ```
 
+GitHub Actions also builds release binaries for all six supported
+OS/architecture combinations on pushes and pull requests.
+
 ## License
 
 Throw is distributed under the MIT License. See [LICENSE](LICENSE), which
-retains the original Toss copyright notice. The `toss/` reference repository
-itself is excluded from commits.
+retains the original Toss copyright notice.
