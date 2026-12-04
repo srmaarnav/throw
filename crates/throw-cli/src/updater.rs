@@ -14,11 +14,21 @@ struct Asset {
 }
 
 pub async fn run(check_only: bool, yes: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let repository = std::env::var("THROW_REPOSITORY")
+        .ok()
+        .or_else(|| option_env!("THROW_REPOSITORY").map(str::to_owned))
+        .ok_or_else(|| {
+            std::io::Error::other(
+                "this build has no release repository configured; set THROW_REPOSITORY=OWNER/REPO",
+            )
+        })?;
     let client = reqwest::Client::builder()
         .user_agent(format!("throw/{}", env!("CARGO_PKG_VERSION")))
         .build()?;
     let release: Release = client
-        .get("https://api.github.com/repos/snyype/throw/releases/latest")
+        .get(format!(
+            "https://api.github.com/repos/{repository}/releases/latest"
+        ))
         .send()
         .await?
         .error_for_status()?
@@ -50,31 +60,55 @@ pub async fn run(check_only: bool, yes: bool) -> Result<(), Box<dyn std::error::
             return Ok(());
         }
     }
-    let os = if cfg!(target_os = "windows") {
-        "windows"
-    } else if cfg!(target_os = "macos") {
-        "darwin"
-    } else {
-        "linux"
+    let os = match std::env::consts::OS {
+        "windows" => "windows",
+        "macos" => "darwin",
+        "linux" => "linux",
+        other => {
+            return Err(std::io::Error::other(format!(
+                "automatic updates are not available for {other}"
+            ))
+            .into());
+        }
     };
-    let arch = if cfg!(target_arch = "x86_64") {
-        "amd64"
-    } else {
-        "arm64"
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => {
+            return Err(std::io::Error::other(format!(
+                "automatic updates are not available for {other}"
+            ))
+            .into());
+        }
     };
-    let ext = if cfg!(target_os = "windows") {
-        ".exe"
-    } else {
-        ""
-    };
+    let ext = if os == "windows" { ".exe" } else { "" };
     let asset_name = format!("throw-{os}-{arch}{ext}");
     let asset = release
         .assets
         .iter()
         .find(|asset| asset.name == asset_name)
         .ok_or_else(|| std::io::Error::other(format!("release has no {asset_name} asset")))?;
+    let checksums = release
+        .assets
+        .iter()
+        .find(|asset| asset.name == "checksums.txt")
+        .ok_or_else(|| std::io::Error::other("release has no checksums.txt asset"))?;
+    let checksum_text = client
+        .get(&checksums.browser_download_url)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    let expected = checksum_for(&checksum_text, &asset_name)
+        .ok_or_else(|| std::io::Error::other(format!("checksum missing for {asset_name}")))?;
     let exe = std::env::current_exe()?;
-    let temp = exe.with_file_name(format!(".throw-update-{}", std::process::id()));
+    let temp_name = if os == "windows" {
+        format!(".throw-update-{}.exe", std::process::id())
+    } else {
+        format!(".throw-update-{}", std::process::id())
+    };
+    let temp = exe.with_file_name(temp_name);
     let mut file = std::fs::File::create(&temp)?;
     let response = client
         .get(&asset.browser_download_url)
@@ -82,20 +116,67 @@ pub async fn run(check_only: bool, yes: bool) -> Result<(), Box<dyn std::error::
         .await?
         .error_for_status()?;
     let bytes = response.bytes().await?;
+    use sha2::{Digest, Sha256};
+    let actual = format!("{:x}", Sha256::digest(&bytes));
+    if actual != expected {
+        std::fs::remove_file(&temp).ok();
+        return Err(std::io::Error::other("download checksum did not match checksums.txt").into());
+    }
     use std::io::Write;
     file.write_all(&bytes)?;
     file.flush()?;
     drop(file);
     #[cfg(unix)]
     std::fs::set_permissions(&temp, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
-    let output = std::process::Command::new(&temp).arg("--version").output();
-    if output.is_err() || !output.unwrap().status.success() {
+    let output = std::process::Command::new(&temp)
+        .arg("--version")
+        .output()?;
+    if !output.status.success() {
         std::fs::remove_file(temp).ok();
         return Err(std::io::Error::other("downloaded executable failed validation").into());
     }
     #[cfg(windows)]
-    std::fs::rename(&exe, exe.with_extension("old"))?;
+    {
+        let backup = exe.with_extension("old");
+        if backup.exists() {
+            std::fs::remove_file(&backup)?;
+        }
+        std::fs::rename(&exe, &backup)?;
+        if let Err(error) = std::fs::rename(&temp, &exe) {
+            std::fs::rename(&backup, &exe)?;
+            return Err(error.into());
+        }
+    }
+    #[cfg(not(windows))]
     std::fs::rename(temp, exe)?;
     println!("Updated throw to v{}", latest);
     Ok(())
+}
+
+fn checksum_for(checksums: &str, asset_name: &str) -> Option<String> {
+    checksums.lines().find_map(|line| {
+        let (checksum, name) = line.split_once(char::is_whitespace)?;
+        let name = name.trim().trim_start_matches('*');
+        (name == asset_name).then(|| checksum.to_ascii_lowercase())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::checksum_for;
+
+    #[test]
+    fn reads_sha256sum_manifest_entries() {
+        assert_eq!(
+            checksum_for("abc123  throw-linux-amd64\n", "throw-linux-amd64"),
+            Some("abc123".into())
+        );
+        assert_eq!(
+            checksum_for(
+                "abc123 *throw-windows-amd64.exe\n",
+                "throw-windows-amd64.exe"
+            ),
+            Some("abc123".into())
+        );
+    }
 }

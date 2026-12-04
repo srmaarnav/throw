@@ -4,9 +4,12 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -15,19 +18,27 @@ jobs:
       - run: cargo test --workspace
       - run: cargo build --release --workspace
 
-  cross-build:
+  platform-build:
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - target: x86_64-pc-windows-msvc
-          - target: x86_64-apple-darwin
-          - target: aarch64-apple-darwin
-          - target: x86_64-unknown-linux-musl
-    runs-on: ubuntu-latest
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - run: cargo build --release --target ${{ matrix.target }} -p throw-cli
-
+      - run: cargo build --locked --release --target ${{ matrix.target }} -p throw-cli

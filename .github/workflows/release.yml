@@ -1,0 +1,207 @@
+name: Release & Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: release-and-pages
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  pages:
+    needs: check
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - name: Prepare site links
+        run: |
+          mkdir site
+          cp -R docs/. site/
+          sed -i "s#OWNER/REPO#${GITHUB_REPOSITORY}#g" site/index.html
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4
+
+  version:
+    needs: check
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+      exists: ${{ steps.read.outputs.exists }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - id: read
+        shell: bash
+        run: |
+          VERSION=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "throw-cli") | .version')
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected a stable x.y.z Cargo version, got '$VERSION'"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+            echo "Release v$VERSION already exists."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: version
+    if: needs.version.outputs.exists == 'false'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux
+            arch: amd64
+            suffix: ""
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            platform: linux
+            arch: arm64
+            suffix: ""
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            platform: darwin
+            arch: amd64
+            suffix: ""
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            platform: darwin
+            arch: arm64
+            suffix: ""
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            platform: windows
+            arch: amd64
+            suffix: ".exe"
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            platform: windows
+            arch: arm64
+            suffix: ".exe"
+    runs-on: ${{ matrix.runner }}
+    env:
+      THROW_REPOSITORY: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --locked --release --target ${{ matrix.target }} -p throw-cli
+      - name: Stage release binary
+        shell: bash
+        run: |
+          mkdir -p artifact
+          cp "target/${{ matrix.target }}/release/throw${{ matrix.suffix }}" \
+            "artifact/throw-${{ matrix.platform }}-${{ matrix.arch }}${{ matrix.suffix }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: throw-${{ matrix.platform }}-${{ matrix.arch }}
+          path: artifact/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [version, build]
+    if: needs.version.outputs.exists == 'false'
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create checksums
+        run: |
+          cd dist
+          sha256sum throw-* > checksums.txt
+          ls -lh
+      - name: Release notes
+        run: |
+          VERSION="${{ needs.version.outputs.version }}"
+          PREV=$(git tag -l 'v*' --sort=-v:refname | head -n1)
+          {
+            echo "## What's new"
+            if [ -n "$PREV" ]; then
+              git log "$PREV..HEAD" --no-merges --pretty='- %s'
+            else
+              git log --no-merges --pretty='- %s'
+            fi
+            echo
+            echo "Install from the latest release:"
+            echo '```sh'
+            echo "curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | THROW_REPOSITORY=${GITHUB_REPOSITORY} sh"
+            echo '```'
+            echo
+            echo 'Windows PowerShell:'
+            echo '```powershell'
+            echo '$installer = Join-Path $env:TEMP "throw-install.ps1"'
+            echo "Invoke-WebRequest https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.ps1 -OutFile \$installer"
+            echo "& \$installer -Repository ${GITHUB_REPOSITORY}"
+            echo 'Remove-Item $installer'
+            echo '```'
+          } > notes.md
+          cat notes.md
+      - name: Publish platform releases
+        run: |
+          VERSION="${{ needs.version.outputs.version }}"
+          publish_platform() {
+            TAG="$1"
+            TITLE="$2"
+            shift 2
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" "$@" --clobber
+              gh release edit "$TAG" --title "$TITLE" --notes-file notes.md --latest=false
+            else
+              gh release create "$TAG" "$@" --target "$GITHUB_SHA" \
+                --title "$TITLE" --notes-file notes.md --latest=false
+            fi
+          }
+          publish_platform "linux-$VERSION" "Linux v$VERSION" dist/throw-linux-* dist/checksums.txt
+          publish_platform "darwin-$VERSION" "macOS v$VERSION" dist/throw-darwin-* dist/checksums.txt
+          publish_platform "win-$VERSION" "Windows v$VERSION" dist/throw-windows-* dist/checksums.txt
+      - name: Publish combined latest release
+        run: |
+          VERSION="${{ needs.version.outputs.version }}"
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            gh release upload "v$VERSION" dist/* --clobber
+            gh release edit "v$VERSION" --title "Throw v$VERSION" --notes-file notes.md --latest
+          else
+            gh release create "v$VERSION" dist/* \
+              --target "$GITHUB_SHA" --title "Throw v$VERSION" --notes-file notes.md --latest
+          fi
