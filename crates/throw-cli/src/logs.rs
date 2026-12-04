@@ -45,10 +45,8 @@ pub fn read_entries(limit: Option<usize>) -> std::io::Result<Vec<LogEntry>> {
             entries.push(entry);
         }
     }
-    if let Some(limit) = limit {
-        if entries.len() > limit {
-            entries.drain(..entries.len() - limit);
-        }
+    if let Some(limit) = limit.filter(|limit| entries.len() > *limit) {
+        entries.drain(..entries.len() - limit);
     }
     Ok(entries)
 }

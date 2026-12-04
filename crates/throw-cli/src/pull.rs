@@ -31,10 +31,12 @@ pub async fn download(
         return Err(io::Error::other(format!("sender refused: {}", head.status())).into());
     }
     let mut name = fallback_name;
-    if let Some(disposition) = head.headers().get(reqwest::header::CONTENT_DISPOSITION) {
-        if let Some(parsed) = crate::disposition_name(disposition.to_str().ok()) {
-            name = parsed;
-        }
+    if let Some(parsed) = head
+        .headers()
+        .get(reqwest::header::CONTENT_DISPOSITION)
+        .and_then(|disposition| crate::disposition_name(disposition.to_str().ok()))
+    {
+        name = parsed;
     }
     let size = head.content_length();
     let ranges = head
