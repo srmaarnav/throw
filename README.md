@@ -78,6 +78,8 @@ Remove-Item $installer
 ```
 
 Installers are provided for Linux, macOS, and Windows on amd64 and arm64.
+Linux release binaries are built on Ubuntu 22.04 and require glibc 2.35 or
+newer.
 You can also download a binary and `checksums.txt` from
 [GitHub Releases](https://github.com/srmaarnav/throw/releases).
 
