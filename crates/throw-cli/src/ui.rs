@@ -26,8 +26,9 @@ use std::{
 pub struct TransferProgress {
     name: Arc<str>,
     detail: Arc<str>,
-    total: Option<u64>,
+    total: Arc<AtomicU64>,
     transferred: Arc<AtomicU64>,
+    completed: Arc<AtomicU64>,
     initial: Arc<AtomicU64>,
     active: Arc<AtomicUsize>,
     started_at: Instant,
@@ -46,8 +47,9 @@ impl TransferProgress {
         Self {
             name: name.into(),
             detail: link.into(),
-            total: Some(total),
+            total: Arc::new(AtomicU64::new(total)),
             transferred: Arc::default(),
+            completed: Arc::default(),
             initial: Arc::default(),
             active: Arc::default(),
             started_at,
@@ -64,8 +66,9 @@ impl TransferProgress {
         Self {
             name: name.into(),
             detail: link.into(),
-            total,
+            total: Arc::new(AtomicU64::new(total.unwrap_or(u64::MAX))),
             transferred: Arc::default(),
+            completed: Arc::default(),
             initial: Arc::default(),
             active: Arc::default(),
             started_at: Instant::now(),
@@ -76,11 +79,26 @@ impl TransferProgress {
 
     pub fn set_transferred(&self, bytes: u64) {
         self.transferred.store(bytes, Ordering::Relaxed);
+        self.completed.store(bytes, Ordering::Relaxed);
         self.initial.store(bytes, Ordering::Relaxed);
     }
 
     pub fn add_bytes(&self, bytes: u64) {
         self.transferred.fetch_add(bytes, Ordering::Relaxed);
+        self.completed.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn add_network_bytes(&self, bytes: u64) {
+        self.transferred.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn add_completed(&self, bytes: u64) {
+        self.completed.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn set_total(&self, total: Option<u64>) {
+        self.total
+            .store(total.unwrap_or(u64::MAX), Ordering::Relaxed);
     }
 
     pub fn begin_transfer(&self) -> ActiveTransfer {
@@ -156,6 +174,11 @@ impl TerminalSession {
     fn draw(&mut self, progress: &TransferProgress) -> io::Result<()> {
         let elapsed = progress.started_at.elapsed().as_secs_f64().max(0.001);
         let transferred = progress.transferred.load(Ordering::Relaxed);
+        let completed = progress.completed.load(Ordering::Relaxed);
+        let total = match progress.total.load(Ordering::Relaxed) {
+            u64::MAX => None,
+            total => Some(total),
+        };
         let initial = progress.initial.load(Ordering::Relaxed);
         let rate = transferred.saturating_sub(initial) as f64 / elapsed;
         let is_sending = progress.expires_at.is_some();
@@ -199,16 +222,20 @@ impl TerminalSession {
                 rows[1],
             );
 
-            let transfer_label = if is_sending { "Sent" } else { "Received" };
-            let total = progress
-                .total
+            let total_label = total
                 .map(crate::human_bytes)
                 .unwrap_or_else(|| "unknown".to_owned());
-            frame.render_widget(
-                Paragraph::new(format!(
-                    "File size: {total}    {transfer_label}: {}",
+            let transfer_summary = if is_sending {
+                format!("Sent: {}", crate::human_bytes(completed))
+            } else {
+                format!(
+                    "Complete: {}    Received: {}",
+                    crate::human_bytes(completed),
                     crate::human_bytes(transferred)
-                )),
+                )
+            };
+            frame.render_widget(
+                Paragraph::new(format!("File size: {total_label}    {transfer_summary}")),
                 rows[2],
             );
             frame.render_widget(
@@ -234,16 +261,15 @@ impl TerminalSession {
                     format!("Share expires in {}", format_duration(remaining)),
                 )
             } else {
-                let ratio = progress
-                    .total
+                let ratio = total
                     .filter(|total| *total > 0)
-                    .map(|total| (transferred as f64 / total as f64).clamp(0.0, 1.0))
+                    .map(|total| (completed as f64 / total as f64).clamp(0.0, 1.0))
                     .unwrap_or(0.0);
                 let percent = (ratio * 100.0).round() as u8;
                 let eta = if rate > 0.0 {
-                    progress.total.map_or_else(
+                    total.map_or_else(
                         || "unknown".to_owned(),
-                        |total| format_seconds(total.saturating_sub(transferred) as f64 / rate),
+                        |total| format_seconds(total.saturating_sub(completed) as f64 / rate),
                     )
                 } else {
                     "calculating".to_owned()
@@ -312,6 +338,20 @@ mod tests {
                 .transferred
                 .load(std::sync::atomic::Ordering::Relaxed),
             25
+        );
+        progress.add_network_bytes(10);
+        progress.add_completed(4);
+        assert_eq!(
+            progress
+                .transferred
+                .load(std::sync::atomic::Ordering::Relaxed),
+            35
+        );
+        assert_eq!(
+            progress
+                .completed
+                .load(std::sync::atomic::Ordering::Relaxed),
+            29
         );
         {
             let _active = progress.begin_transfer();

@@ -110,7 +110,9 @@ throw --version
 In an interactive terminal, sharing and downloading show a live full-screen
 progress view. On the sender, it displays the share link, expiry countdown,
 active connections, and aggregate bytes sent. On the receiver, it displays
-download progress, speed, and ETA. Press `Ctrl+C` to stop the operation.
+completed file bytes separately from network bytes received, plus speed and
+ETA; this keeps the progress bar accurate when a range is retried. Press
+`Ctrl+C` to stop the operation.
 
 Use `-q` when sharing to disable the full-screen view and keep plain terminal
 output. Non-interactive output is plain text automatically. Folder sharing
@@ -127,11 +129,15 @@ directory.
    link. The server stops when its expiry time is reached or the process exits.
 2. The receiver requests the file directly from the sender. No file is uploaded
    to an intermediary.
-3. Throw streams data to disk. A single-connection download can resume from
-   its `.part` file when the sender supports HTTP Range requests.
+3. Throw streams data to disk. Single-connection downloads can resume from
+   saved partial data when the sender provides a stable ETag or Last-Modified
+   validator; Throw uses `If-Range` to avoid joining bytes from different file
+   versions.
 4. For files larger than 8 MiB, Throw can request multiple HTTP byte ranges
    (`-c` controls the requested connection count, from 1 to 16; the default is
-   4).
+   4). It saves completed 8 MiB ranges and retries transient range failures up
+   to three attempts. Completed ranges can be reused after interruption when
+   the sender provides a stable validator.
 
 Throw works independently of the original Go Toss application. Both programs
 can also interoperate using their shared HTTP file protocol. The Toss reference
@@ -167,8 +173,11 @@ printed port.
 
 ## Limitations
 
-- Parallel downloads do not yet persist completed segment progress or retry
-  failed segments.
+- If a sender does not provide a stable ETag or Last-Modified validator,
+  Throw safely restarts an interrupted download instead of reusing unverified
+  partial data.
+- Only one active download of a given URL is allowed per Throw installation so
+  concurrent pulls cannot modify the same partial file.
 - The sender TUI reports aggregate activity rather than per-recipient progress.
 - `throw update` requires a release repository. Official release builds are
   configured for `srmaarnav/throw`; for a local build, set

@@ -4,7 +4,10 @@ use axum::{
     extract::{OriginalUri, State},
     http::{
         HeaderMap, HeaderValue, Method, StatusCode,
-        header::{ALLOW, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE},
+        header::{
+            ALLOW, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
+            IF_RANGE, RANGE,
+        },
     },
     response::Response,
     routing::get,
@@ -27,6 +30,7 @@ mod folder;
 mod logs;
 mod paths;
 mod pull;
+mod resume;
 mod ui;
 mod updater;
 
@@ -344,7 +348,16 @@ async fn handle_request(
         return response;
     }
 
-    let file_metadata = match tokio::fs::metadata(state.path.as_ref()).await {
+    let file = match tokio::fs::File::open(state.path.as_ref()).await {
+        Ok(file) => file,
+        Err(_) => {
+            return text_response(
+                StatusCode::NOT_FOUND,
+                "The shared file is no longer available.",
+            );
+        }
+    };
+    let file_metadata = match file.metadata().await {
         Ok(metadata) => metadata,
         Err(_) => {
             return text_response(
@@ -354,6 +367,7 @@ async fn handle_request(
         }
     };
     let size = file_metadata.len();
+    let etag = file_etag(&file_metadata);
 
     let mut response = Response::new(Body::empty());
     response.headers_mut().insert(
@@ -375,6 +389,12 @@ async fn handle_request(
         axum::http::header::ACCEPT_RANGES,
         HeaderValue::from_static("bytes"),
     );
+    if let Some(value) = etag
+        .as_deref()
+        .and_then(|value| HeaderValue::from_str(value).ok())
+    {
+        response.headers_mut().insert(ETAG, value);
+    }
 
     if method == Method::HEAD {
         response.headers_mut().insert(
@@ -385,7 +405,15 @@ async fn handle_request(
         return response;
     }
 
-    let range = headers.get(RANGE).and_then(|value| value.to_str().ok());
+    let requested_range = headers.get(RANGE).and_then(|value| value.to_str().ok());
+    let if_range_matches = headers.get(IF_RANGE).is_none_or(|value| {
+        value
+            .to_str()
+            .ok()
+            .zip(etag.as_deref())
+            .is_some_and(|(if_range, etag)| if_range == etag)
+    });
+    let range = if_range_matches.then_some(requested_range).flatten();
     let (start, end) = match parse_range(range, size) {
         Ok(range) => range.unwrap_or((0, size.saturating_sub(1))),
         Err(_) => {
@@ -400,15 +428,7 @@ async fn handle_request(
     };
     let length = if size == 0 { 0 } else { end - start + 1 };
 
-    let mut file = match tokio::fs::File::open(state.path.as_ref()).await {
-        Ok(file) => file,
-        Err(_) => {
-            return text_response(
-                StatusCode::NOT_FOUND,
-                "The shared file is no longer available.",
-            );
-        }
-    };
+    let mut file = file;
     if start > 0 {
         use tokio::io::AsyncSeekExt;
         if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
@@ -421,13 +441,15 @@ async fn handle_request(
     use tokio::io::AsyncReadExt;
     let progress = state.progress.clone();
     let active = progress.begin_transfer();
-    let stream = tokio_util::io::ReaderStream::new(file.take(length)).map(move |chunk| {
-        if let Ok(bytes) = &chunk {
-            progress.add_bytes(bytes.len() as u64);
-        }
-        let _active = &active;
-        chunk
-    });
+    let stream = tokio_util::io::ReaderStream::with_capacity(file.take(length), 64 * 1024).map(
+        move |chunk| {
+            if let Ok(bytes) = &chunk {
+                progress.add_bytes(bytes.len() as u64);
+            }
+            let _active = &active;
+            chunk
+        },
+    );
     let body = Body::from_stream(stream);
     *response.body_mut() = body;
     response.headers_mut().insert(
@@ -491,6 +513,15 @@ fn text_response(status: StatusCode, text: &str) -> Response {
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
     response
+}
+
+fn file_etag(metadata: &std::fs::Metadata) -> Option<String> {
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())?
+        .as_nanos();
+    Some(format!("\"{:x}-{:x}\"", metadata.len(), modified))
 }
 
 fn human_bytes(size: u64) -> String {
